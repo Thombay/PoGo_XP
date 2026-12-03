@@ -1,4 +1,4 @@
-﻿date,account,entry_type,dex_number,form,registered,can_evolve_now,notes
+date,account,entry_type,dex_number,form,registered,can_evolve_now,notes
 2026-06-11,Cerius,pokemon,1,,true,false,
 2026-06-11,Cerius,pokemon,2,,true,false,
 2026-06-11,Cerius,pokemon,3,,true,false,
@@ -9565,3 +9565,6 @@
 2026-11-17,Thombay,xxs,18,,true,false,
 2026-11-17,Thombay,xxs,22,,true,false,
 2026-11-17,Thombay,xxs,40,,true,false,
+2026-12-03,Thombay,lucky,10,,true,false,
+2026-12-03,Thombay,lucky,12,,true,false,
+2026-12-03,Thombay,lucky,11,,true,false,
