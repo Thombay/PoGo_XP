@@ -46,10 +46,14 @@ from webapp.pokedex_sync import catalog_in_go_and_names
 from webapp.metrics import (
     BASELINE_MIN_WINDOWS_DEFAULT,
     WINDOW_DAYS_DEFAULT,
+    WINDOW_OVERALL,
     build_activity_pace_list,
     build_cumulative_gain_df,
     compute_player_kpis_window,
+    is_overall_window,
+    metric_suffix,
     recent_gain_table_from_metrics,
+    window_label,
 )
 from webapp.data_files import (
     add_account_to_groups,
@@ -105,7 +109,7 @@ MEDAL_INPUT_CORE_ACCOUNTS = ["Thombay", "Cerius", "Thomzay"]
 MEDAL_EXPLORER_CORE_ACCOUNTS = ["Thombay", "Cerius", "Thomzay"]
 DERIVED_MEDAL_ID = "platinum_medals"
 DATA_INPUT_TYPES = {"xp", "medal", "pokedex"}
-DASHBOARD_WINDOW_OPTIONS = [7, 30]
+DASHBOARD_WINDOW_OPTIONS = [7, 30, WINDOW_OVERALL]
 MIN_ELIGIBLE_FOR_30D_DEFAULT = 2
 TREND_MIN_DATE = pd.Timestamp("2025-01-01")
 TREND_MIN_DATE_LABEL = "2025-01-01"
@@ -1787,7 +1791,7 @@ def render_xp_explorer_section(
     show_personal_activity: bool = False,
     additional_subset_df: pd.DataFrame | None = None,
     show_global_activity_trends: bool = False,
-    activity_window_days: int = 7,
+    activity_window_days: int | str = 7,
     leader_preference_key: str | None = None,
 ) -> None:
     render_xp_explorer_section_view(
@@ -1810,7 +1814,7 @@ def _render_xp_explorer_section_impl(
     show_personal_activity: bool = False,
     additional_subset_df: pd.DataFrame | None = None,
     show_global_activity_trends: bool = False,
-    activity_window_days: int = 7,
+    activity_window_days: int | str = 7,
     leader_preference_key: str | None = None,
 ) -> None:
     st.subheader("XP Explorer")
@@ -2240,8 +2244,12 @@ def _render_xp_explorer_section_impl(
 
             caught_series = _medal_series("collector", activity_accounts)
             km_series = _medal_series("jogger", activity_accounts)
-            window_days = int(activity_window_days) if int(activity_window_days) in {7, 30} else 7
-            w_label = f"{window_days}d"
+            if is_overall_window(activity_window_days):
+                window_days = WINDOW_OVERALL
+            else:
+                parsed_activity_window = int(activity_window_days)
+                window_days = parsed_activity_window if parsed_activity_window in {7, 30} else 7
+            w_label = window_label(window_days)
             eligible_col = window_col("eligible", window_days)
             eligible_baseline_col = window_col("eligible_baseline", window_days)
             window_end_col = window_col("window_end", window_days)
@@ -3724,11 +3732,11 @@ def latest_xp_snapshot(xp_df: pd.DataFrame) -> pd.DataFrame:
     return latest[cols].copy()
 
 
-def window_suffix(window_days: int) -> str:
-    return f"{int(window_days)}d"
+def window_suffix(window_days: int | str) -> str:
+    return metric_suffix(window_days)
 
 
-def window_col(base: str, window_days: int) -> str:
+def window_col(base: str, window_days: int | str) -> str:
     return f"{base}_{window_suffix(window_days)}"
 
 
@@ -3854,11 +3862,21 @@ def account_cell_style(value: object, account_color_map: dict[str, str]) -> str:
     return f"background-color: {_hex_to_rgba(color, 0.16)}; border-left: 0.38rem solid {color}; font-weight: 600;"
 
 
-def normalize_dashboard_window_days(value: object, fallback: int) -> int:
-    parsed = parse_window_days(value, fallback=fallback)
+def normalize_dashboard_window_days(value: object, fallback: int | str) -> int | str:
+    if is_overall_window(value):
+        return WINDOW_OVERALL
+    if is_overall_window(fallback):
+        resolved_fallback: int | str = WINDOW_OVERALL
+        parse_fallback = WINDOW_DAYS_DEFAULT
+    else:
+        resolved_fallback = int(fallback)
+        parse_fallback = resolved_fallback
+    if re.search(r"\d", str(value)) is None:
+        return resolved_fallback
+    parsed = parse_window_days(value, fallback=parse_fallback)
     if int(parsed) in DASHBOARD_WINDOW_OPTIONS:
         return int(parsed)
-    return int(fallback)
+    return resolved_fallback
 
 
 def load_ui_preferences(path: Path = UI_PREFERENCES_PATH) -> dict[str, object]:
@@ -4018,17 +4036,17 @@ def mark_session_flag(key: str) -> None:
     st.session_state[str(key)] = True
 
 
-def load_saved_dashboard_window_days(fallback: int, path: Path = UI_PREFERENCES_PATH) -> int:
+def load_saved_dashboard_window_days(fallback: int | str, path: Path = UI_PREFERENCES_PATH) -> int | str:
     prefs = load_ui_preferences(path)
     return normalize_dashboard_window_days(prefs.get(UI_PREF_DASHBOARD_WINDOW_DAYS), fallback=fallback)
 
 
-def save_dashboard_window_days(window_days: int, path: Path = UI_PREFERENCES_PATH) -> None:
+def save_dashboard_window_days(window_days: int | str, path: Path = UI_PREFERENCES_PATH) -> None:
     normalized = normalize_dashboard_window_days(window_days, fallback=DASHBOARD_WINDOW_OPTIONS[0])
     prefs = load_ui_preferences(path)
-    if prefs.get(UI_PREF_DASHBOARD_WINDOW_DAYS) == int(normalized):
+    if prefs.get(UI_PREF_DASHBOARD_WINDOW_DAYS) == normalized:
         return
-    prefs[UI_PREF_DASHBOARD_WINDOW_DAYS] = int(normalized)
+    prefs[UI_PREF_DASHBOARD_WINDOW_DAYS] = normalized
     save_ui_preferences(prefs, path)
 
 
@@ -4110,22 +4128,21 @@ def render_kpi_card(
 
 def compute_metrics_by_window(
     xp_df: pd.DataFrame,
-    window_options: list[int] | None = None,
+    window_options: list[int | str] | None = None,
     baseline_min_windows: int = BASELINE_MIN_WINDOWS_DEFAULT,
-) -> dict[int, pd.DataFrame]:
+) -> dict[int | str, pd.DataFrame]:
     windows = window_options or DASHBOARD_WINDOW_OPTIONS
-    out: dict[int, pd.DataFrame] = {}
+    out: dict[int | str, pd.DataFrame] = {}
     for w in windows:
-        w_int = int(w)
-        out[w_int] = compute_player_kpis_window(
+        out[w] = compute_player_kpis_window(
             xp_df,
-            window_days=w_int,
+            window_days=w,
             baseline_min_windows=baseline_min_windows,
         )
     return out
 
 
-def count_window_eligible(metrics_df: pd.DataFrame, window_days: int, baseline: bool = False) -> int:
+def count_window_eligible(metrics_df: pd.DataFrame, window_days: int | str, baseline: bool = False) -> int:
     if metrics_df.empty:
         return 0
     col = window_col("eligible_baseline" if baseline else "eligible", window_days)
@@ -4135,7 +4152,7 @@ def count_window_eligible(metrics_df: pd.DataFrame, window_days: int, baseline: 
 
 
 def auto_default_window_days(
-    metrics_by_window: dict[int, pd.DataFrame],
+    metrics_by_window: dict[int | str, pd.DataFrame],
     preferred_window_days: int = WINDOW_DAYS_DEFAULT,
     fallback_window_days: int = 7,
     min_eligible_for_preferred: int = MIN_ELIGIBLE_FOR_30D_DEFAULT,
@@ -4144,9 +4161,10 @@ def auto_default_window_days(
         return int(fallback_window_days)
 
     scored_windows: list[tuple[int, int]] = []
-    for window_days in sorted(metrics_by_window.keys()):
-        eligible_count = count_window_eligible(metrics_by_window.get(int(window_days), pd.DataFrame()), int(window_days), baseline=False)
-        scored_windows.append((int(window_days), int(eligible_count)))
+    day_windows = sorted(window for window in metrics_by_window if type(window) is int)
+    for window_days in day_windows:
+        eligible_count = count_window_eligible(metrics_by_window.get(window_days, pd.DataFrame()), window_days, baseline=False)
+        scored_windows.append((window_days, int(eligible_count)))
     if not scored_windows:
         return int(fallback_window_days)
 
@@ -4727,7 +4745,7 @@ def _build_dashboard_export_payload(
     goals_df: pd.DataFrame,
     curve_map: dict[int, int],
     show_medals: bool,
-    window_days: int,
+    window_days: int | str,
     selected_gap_leader: str | None = None,
     xp_explorer_date_range: tuple[date, date] | list[date] | None = None,
     xp_explorer_players: list[str] | tuple[str, ...] | None = None,
@@ -4794,8 +4812,9 @@ def _build_dashboard_export_payload(
             "generated_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
-    w = int(window_days)
-    w_label = f"{w}d"
+    w = normalize_dashboard_window_days(window_days, fallback=DASHBOARD_WINDOW_OPTIONS[0])
+    w_label = window_label(w)
+    gain_period = "Overall" if is_overall_window(w) else f"Last {w} Days"
     eligible_col = window_col("eligible", w)
     eligible_baseline_col = window_col("eligible_baseline", w)
     window_end_col = window_col("window_end", w)
@@ -5884,7 +5903,7 @@ def _build_dashboard_export_payload(
 
     chart_items: list[tuple[str, go.Figure | None]] = [
         ("PoGo XP Growth", fig_growth),
-        (f"XP Gain (Last {w} Days)", fig_gain),
+        (f"XP Gain ({gain_period})", fig_gain),
         ("XP Explorer: XP Gain Over Time", fig_xp_gain_over_time),
         ("XP Explorer: Interval Pace (XP/day)", fig_pace),
         ("XP Explorer: Gap Change Since First Snapshot", fig_gap),
@@ -5895,7 +5914,7 @@ def _build_dashboard_export_payload(
 
     ordered_blocks: list[dict[str, object]] = [
         {"type": "chart", "title": "PoGo XP Growth", "figure": fig_growth},
-        {"type": "chart", "title": f"XP Gain (Last {w} Days)", "figure": fig_gain},
+        {"type": "chart", "title": f"XP Gain ({gain_period})", "figure": fig_gain},
         {"type": "chart", "title": "XP Explorer: XP Gain Over Time", "figure": fig_xp_gain_over_time},
         {"type": "chart", "title": "XP Explorer: Interval Pace (XP/day)", "figure": fig_pace},
         {"type": "chart", "title": "XP Explorer: Gap Change Since First Snapshot", "figure": fig_gap},
@@ -5906,7 +5925,7 @@ def _build_dashboard_export_payload(
 
     sections: list[tuple[str, pd.DataFrame]] = [
         ("Current XP Ranking", ranking_view),
-        (f"XP Gain Table (Last {w} Days)", gain_view),
+        (f"XP Gain Table ({gain_period})", gain_view),
     ]
     sections.extend(activity_sections)
     if show_medals:
@@ -5977,9 +5996,13 @@ def build_export_html_callback(config: dict[str, object]):
         set(xp_local["Spieler"].dropna().astype(str).tolist())
         | set(display_medal_local["account"].dropna().astype(str).tolist())
     )
-    window_days = int(config.get("window_days") or load_saved_dashboard_window_days(DASHBOARD_WINDOW_OPTIONS[0]))
+    saved_window_days = load_saved_dashboard_window_days(DASHBOARD_WINDOW_OPTIONS[0])
+    window_days = normalize_dashboard_window_days(
+        config.get("window_days") or saved_window_days,
+        fallback=saved_window_days,
+    )
 
-    def _build_html(dashboard: str, group: str, export_mode: str, window_days_inner: int) -> str:
+    def _build_html(dashboard: str, group: str, export_mode: str, window_days_inner: int | str) -> str:
         selected_accounts = accounts_for_selected_group(group, groups_local, all_dashboard_accounts_local)
         if not selected_accounts:
             raise ValueError(f"No accounts found for group `{group}`.")
@@ -6009,7 +6032,7 @@ def build_export_html_callback(config: dict[str, object]):
             curve_map=curve_map_local,
             show_medals=show_medals,
             export_mode=export_mode,
-            window_days=int(window_days_inner or window_days),
+            window_days=normalize_dashboard_window_days(window_days_inner or window_days, fallback=window_days),
             selected_gap_leader=gap_leader,
             medal_only=medal_only,
         )
@@ -6071,7 +6094,7 @@ def rebuild_and_publish_github_pages_exports(
         targets=targets,
         build_html=build_export_html_callback(config),
         export_mode=str(config.get("export_mode") or "dark"),
-        window_days=int(config.get("window_days") or 7),
+        window_days=normalize_dashboard_window_days(config.get("window_days") or 7, fallback=7),
         site_dir=github_pages_site_dir(),
         pages_config=pages_config,
         push=True,
@@ -6161,16 +6184,17 @@ def build_dashboard_export_html(
     curve_map: dict[int, int],
     show_medals: bool,
     export_mode: str,
-    window_days: int,
+    window_days: int | str,
     selected_gap_leader: str | None = None,
     xp_explorer_date_range: tuple[date, date] | list[date] | None = None,
     xp_explorer_players: list[str] | tuple[str, ...] | None = None,
     medal_only: bool = False,
 ) -> str:
-    default_window = int(window_days)
+    default_window = normalize_dashboard_window_days(window_days, fallback=DASHBOARD_WINDOW_OPTIONS[0])
     window_options = [default_window] if medal_only else list(DASHBOARD_WINDOW_OPTIONS)
 
-    def _build_payload_for_window(window_days_inner: int) -> dict[str, object]:
+    def _build_payload_for_window(window_days_inner: int | str) -> dict[str, object]:
+        selected_window = normalize_dashboard_window_days(window_days_inner, fallback=default_window)
         return _build_dashboard_export_payload(
             selected_accounts=selected_accounts,
             dash_xp_df=dash_xp_df,
@@ -6180,12 +6204,12 @@ def build_dashboard_export_html(
             goals_df=goals_df,
             curve_map=curve_map,
             show_medals=show_medals,
-            window_days=int(window_days_inner),
+            window_days=selected_window,
             selected_gap_leader=selected_gap_leader,
             xp_explorer_date_range=xp_explorer_date_range,
             xp_explorer_players=xp_explorer_players,
             medal_only=medal_only,
-            include_medal_charts=(medal_only or int(window_days_inner) == default_window),
+            include_medal_charts=(medal_only or selected_window == default_window),
         )
 
     return build_dashboard_export_html_impl(
@@ -6211,12 +6235,14 @@ def build_dashboard_export_png(
     curve_map: dict[int, int],
     show_medals: bool,
     export_mode: str,
-    window_days: int,
+    window_days: int | str,
     selected_gap_leader: str | None = None,
     xp_explorer_date_range: tuple[date, date] | list[date] | None = None,
     xp_explorer_players: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bytes | None, str | None]:
-    def _build_payload_for_window(window_days_inner: int) -> dict[str, object]:
+    selected_default = normalize_dashboard_window_days(window_days, fallback=DASHBOARD_WINDOW_OPTIONS[0])
+
+    def _build_payload_for_window(window_days_inner: int | str) -> dict[str, object]:
         return _build_dashboard_export_payload(
             selected_accounts=selected_accounts,
             dash_xp_df=dash_xp_df,
@@ -6226,7 +6252,7 @@ def build_dashboard_export_png(
             goals_df=goals_df,
             curve_map=curve_map,
             show_medals=show_medals,
-            window_days=int(window_days_inner),
+            window_days=normalize_dashboard_window_days(window_days_inner, fallback=selected_default),
             selected_gap_leader=selected_gap_leader,
             xp_explorer_date_range=xp_explorer_date_range,
             xp_explorer_players=xp_explorer_players,
@@ -6236,7 +6262,7 @@ def build_dashboard_export_png(
         dashboard_title=dashboard_title,
         selected_group=selected_group,
         export_mode=export_mode,
-        window_days=int(window_days),
+        window_days=selected_default,
         build_payload_for_window=_build_payload_for_window,
         sort_legend_by_latest_y=sort_legend_by_latest_y,
     )
@@ -6253,7 +6279,7 @@ def render_dashboard_export_button(
     goals_df: pd.DataFrame,
     curve_map: dict[int, int],
     show_medals: bool,
-    window_days: int,
+    window_days: int | str,
     key: str,
     selected_gap_leader: str | None = None,
     xp_explorer_date_range: tuple[date, date] | list[date] | None = None,
@@ -6353,7 +6379,7 @@ def render_dashboard_content(
     goals_df: pd.DataFrame,
     curve_map: dict[int, int],
     show_medals: bool,
-    window_days: int,
+    window_days: int | str,
     window_state_key: str,
     show_30d_limited_hint: bool,
 ) -> None:
@@ -6490,7 +6516,7 @@ if page == "Dashboard Global":
         saved_window_days = load_saved_dashboard_window_days(default_window_days)
         window_key = "dashboard_window_days"
         if window_key not in st.session_state:
-            st.session_state[window_key] = int(saved_window_days)
+            st.session_state[window_key] = saved_window_days
         else:
             st.session_state[window_key] = normalize_dashboard_window_days(
                 st.session_state.get(window_key),
@@ -6502,9 +6528,9 @@ if page == "Dashboard Global":
             st.caption("Window")
             st.segmented_control(
                 "Window",
-                options=[7, 30],
+                options=list(DASHBOARD_WINDOW_OPTIONS),
                 key=window_key,
-                format_func=lambda x: f"{int(x)}d",
+                format_func=window_label,
                 label_visibility="collapsed",
             )
             if show_30d_limited_hint:
@@ -6599,7 +6625,7 @@ if page == "Dashboard Personal":
         saved_window_days = load_saved_dashboard_window_days(default_window_days)
         window_key = "dashboard_window_days"
         if window_key not in st.session_state:
-            st.session_state[window_key] = int(saved_window_days)
+            st.session_state[window_key] = saved_window_days
         else:
             st.session_state[window_key] = normalize_dashboard_window_days(
                 st.session_state.get(window_key),
@@ -6611,9 +6637,9 @@ if page == "Dashboard Personal":
             st.caption("Window")
             st.segmented_control(
                 "Window",
-                options=[7, 30],
+                options=list(DASHBOARD_WINDOW_OPTIONS),
                 key=window_key,
-                format_func=lambda x: f"{int(x)}d",
+                format_func=window_label,
                 label_visibility="collapsed",
             )
             if show_30d_limited_hint:

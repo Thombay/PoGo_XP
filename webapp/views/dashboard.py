@@ -7,7 +7,12 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from webapp.metrics import compute_player_kpis_window, recent_gain_table_from_metrics
+from webapp.metrics import (
+    compute_player_kpis_window,
+    is_overall_window,
+    recent_gain_table_from_metrics,
+    window_label,
+)
 
 
 def render_dashboard_content_view(
@@ -18,7 +23,7 @@ def render_dashboard_content_view(
     goals_df: pd.DataFrame,
     curve_map: dict[int, int],
     show_medals: bool,
-    window_days: int,
+    window_days: int | str,
     window_state_key: str,
     show_30d_limited_hint: bool,
     *,
@@ -26,7 +31,7 @@ def render_dashboard_content_view(
     account_order: Sequence[str],
     derived_medal_id: str,
     baseline_min_windows_default: int,
-    window_col_fn: Callable[[str, int], str],
+    window_col_fn: Callable[[str, int | str], str],
     latest_xp_snapshot_fn: Callable[[pd.DataFrame], pd.DataFrame],
     render_kpi_card_fn: Callable[..., Any],
     format_kpi_number_fn: Callable[[object, str], str],
@@ -36,8 +41,19 @@ def render_dashboard_content_view(
     apply_account_colors_fn: Callable[[Any, dict[str, str]], Any],
     render_plotly_chart_fn: Callable[..., Any],
 ) -> None:
-    w = int(window_days)
-    w_label = f"{w}d"
+    w = window_days
+    w_label = window_label(w)
+
+    def gain_window_help(end_value: object) -> str:
+        end_ts = pd.to_datetime(end_value, errors="coerce")
+        end_text = end_ts.strftime("%Y-%m-%d") if pd.notna(end_ts) else "-"
+        if is_overall_window(w):
+            return f"XP gain from the first snapshot to the latest.\nWindow end: {end_text}"
+        return (
+            f"{w}-day rolling XP gain (xp_at(now) - xp_at(now-{w}d)).\n"
+            f"Window end: {end_text}"
+        )
+
     eligible_col = window_col_fn("eligible", w)
     eligible_baseline_col = window_col_fn("eligible_baseline", w)
     window_end_col = window_col_fn("window_end", w)
@@ -105,7 +121,7 @@ def render_dashboard_content_view(
     )
 
     if window_state_key not in st.session_state:
-        st.session_state[window_state_key] = int(w)
+        st.session_state[window_state_key] = w
 
     if show_medals:
         c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 0.95])
@@ -137,10 +153,7 @@ def render_dashboard_content_view(
             winner=winner_with_level(gain_leader["Spieler"]),
             winner_color=account_color_map.get(str(gain_leader["Spieler"]).strip()),
             context=f"{format_kpi_number_fn(gain_leader[xp_per_day_col], 'XP/day')} pace",
-            help_text=(
-                f"{w}-day rolling XP gain (xp_at(now) - xp_at(now-{w}d)).\n"
-                f"Window end: {gain_to_date.strftime('%Y-%m-%d') if pd.notna(gain_to_date) else '-'}"
-            ),
+            help_text=gain_window_help(gain_to_date),
         )
     elif not eligible_gain_pool.empty:
         render_kpi_card_fn(
@@ -163,10 +176,7 @@ def render_dashboard_content_view(
             winner=winner_with_level(gain_trailer["Spieler"]),
             winner_color=account_color_map.get(str(gain_trailer["Spieler"]).strip()),
             context=f"{format_kpi_number_fn(gain_trailer[xp_per_day_col], 'XP/day')} pace",
-            help_text=(
-                f"{w}-day rolling XP gain (xp_at(now) - xp_at(now-{w}d)).\n"
-                f"Window end: {gain_trailer_to_date.strftime('%Y-%m-%d') if pd.notna(gain_trailer_to_date) else '-'}"
-            ),
+            help_text=gain_window_help(gain_trailer_to_date),
         )
     elif not eligible_gain_pool.empty:
         render_kpi_card_fn(
@@ -212,6 +222,11 @@ def render_dashboard_content_view(
         else:
             fastest = active_kpi_pool.sort_values([xp_per_day_col, xp_gain_col], ascending=[False, False]).iloc[0]
             as_of = pd.to_datetime(fastest[window_end_col], errors="coerce")
+            pace_end = as_of.strftime("%Y-%m-%d") if pd.notna(as_of) else "-"
+            if is_overall_window(w):
+                pace_help = f"Pace from the first snapshot to the latest.\nWindow end: {pace_end}"
+            else:
+                pace_help = f"{w}-day rolling pace.\nWindow end: {pace_end}"
             render_kpi_card_fn(
                 c4,
                 f"Fastest {w_label} Pace",
@@ -219,32 +234,35 @@ def render_dashboard_content_view(
                 winner=winner_with_level(fastest["Spieler"]),
                 winner_color=account_color_map.get(str(fastest["Spieler"]).strip()),
                 context=f"{format_kpi_number_fn(fastest[xp_gain_col], 'XP')} gained in {w_label}",
-                help_text=(
-                    f"{w}-day rolling pace.\n"
-                    f"Window end: {as_of.strftime('%Y-%m-%d') if pd.notna(as_of) else '-'}"
-                ),
+                help_text=pace_help,
             )
 
         if eligible_baseline_pool.empty:
+            if is_overall_window(w):
+                improved_baseline_help = "The full history has no prior-window baseline."
+                declined_baseline_help = "The full history has no prior-window baseline."
+            else:
+                improved_baseline_help = (
+                    f"delta vs baseline where baseline is median of previous rolling {w_label} windows.\n"
+                    f"Requires at least {baseline_min_windows_default} prior windows."
+                )
+                declined_baseline_help = (
+                    "Shows a declined winner only if delta vs baseline is negative.\n"
+                    f"Requires at least {baseline_min_windows_default} prior windows."
+                )
             render_kpi_card_fn(
                 c5,
                 f"Most Improved vs Baseline ({w_label})",
                 "-",
                 context="no baseline-eligible data",
-                help_text=(
-                    f"delta vs baseline where baseline is median of previous rolling {w_label} windows.\n"
-                    f"Requires at least {baseline_min_windows_default} prior windows."
-                ),
+                help_text=improved_baseline_help,
             )
             render_kpi_card_fn(
                 c6,
                 f"Most Declined vs Baseline ({w_label})",
                 "-",
                 context="no baseline-eligible data",
-                help_text=(
-                    "Shows a declined winner only if delta vs baseline is negative.\n"
-                    f"Requires at least {baseline_min_windows_default} prior windows."
-                ),
+                help_text=declined_baseline_help,
             )
         elif baseline_headline_pool.empty:
             render_kpi_card_fn(
@@ -339,10 +357,14 @@ def render_dashboard_content_view(
     else:
         render_kpi_card_fn(last_snapshot_col, "Last XP Snapshot", "-", context="no data")
 
+    if is_overall_window(w):
+        baseline_note = "the full history has no prior-window baseline"
+    else:
+        baseline_note = f"baseline requires >= {baseline_min_windows_default} prior {w_label} windows"
     st.caption(
         f"Eligible for {w_label} stats: {eligible_window}/{total_players} | "
         f"Eligible for baseline comparisons: {eligible_baseline_window}/{total_players} "
-        f"(baseline requires >= {baseline_min_windows_default} prior {w_label} windows) | "
+        f"({baseline_note}) | "
         f"Active in {w_label} window ({xp_gain_col} > 0): {active_kpi_count}/{total_players}"
     )
     if show_30d_limited_hint:
@@ -438,9 +460,14 @@ def render_dashboard_content_view(
                     height=380,
                 )
         with d_right:
-            st.subheader(f"XP Gain (Last {w} Days)")
+            if is_overall_window(w):
+                st.subheader("XP Gain (Overall)")
+                empty_gain_message = "Not enough history yet for an Overall gain view."
+            else:
+                st.subheader(f"XP Gain (Last {w} Days)")
+                empty_gain_message = f"Not enough history yet for {w}-day gain view."
             if dash_recent_gain_df.empty:
-                st.info(f"Not enough history yet for {w}-day gain view.")
+                st.info(empty_gain_message)
             else:
                 gain_top = dash_recent_gain_df.sort_values("xp_gain", ascending=False).head(10).copy()
                 fig_gain = px.bar(

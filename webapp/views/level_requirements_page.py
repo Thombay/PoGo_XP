@@ -12,13 +12,17 @@ from webapp.level_requirements import (
     XP_REQUIREMENT_ID,
     LevelSet,
     RequirementRow,
+    XpLevelForecast,
+    account_xp_standing,
     active_progress_timeline,
     build_level_sets,
+    forecast_xp_level,
     is_platinum_requirement,
     other_account_names,
     progression_start_date,
     upsert_level_requirement_progress,
 )
+from webapp.metrics import WINDOW_OVERALL, window_label
 
 _OTHER_ACCOUNT_KEY = "level_requirements_other_account"
 
@@ -86,9 +90,9 @@ def render_level_requirements_page(
 
     window_days = st.radio(
         "Window",
-        options=[7, 30],
+        options=[7, 30, WINDOW_OVERALL],
         index=0,
-        format_func=lambda days: f"{int(days)} days",
+        format_func=lambda days: window_label(days, long=True),
         horizontal=True,
         key="level_requirements_window",
     )
@@ -99,7 +103,7 @@ def render_level_requirements_page(
         xp_history=xp_df,
         curve_totals=curve_totals,
         account=displayed,
-        window_days=int(window_days),
+        window_days=window_days,
         as_of=as_of,
         levels=REQUIREMENT_LEVELS,
         platinum=medal_df,
@@ -107,6 +111,39 @@ def render_level_requirements_page(
     if not sets:
         st.info("No XP history for this account.")
         return
+
+    standing = account_xp_standing(xp_df, displayed)
+    if standing is not None:
+        level_options = sorted(level for level in curve_totals if level > standing.level)
+        if not level_options:
+            st.write(f"{displayed} is already at the highest level on the curve.")
+        else:
+            target_key = "level_requirements_target_level"
+            if target_key not in st.session_state or st.session_state[target_key] not in level_options:
+                st.session_state[target_key] = level_options[0]
+            target_level = int(
+                st.selectbox(
+                    "Level",
+                    options=level_options,
+                    format_func=lambda level: f"Level {level}",
+                    key=target_key,
+                )
+            )
+            forecast = forecast_xp_level(
+                xp_history=xp_df,
+                curve_totals=curve_totals,
+                account=displayed,
+                target_level=target_level,
+                window_days=window_days,
+                as_of=as_of,
+            )
+            st.write(
+                _xp_only_forecast_sentence(
+                    forecast,
+                    window_days=window_days,
+                    target_level=target_level,
+                )
+            )
 
     reached = [level_set for level_set in sets if level_set.status == "reached"]
     active = [level_set for level_set in sets if level_set.status == "active"]
@@ -159,6 +196,45 @@ def _account_options(xp_df: pd.DataFrame, accounts: list[str] | None) -> list[st
         seen.add(name)
         options.append(name)
     return options
+
+
+def _xp_only_forecast_sentence(
+    forecast: XpLevelForecast | None,
+    *,
+    window_days: int | str,
+    target_level: int,
+) -> str:
+    window = window_label(window_days, long=True)
+    level = int(target_level if forecast is None else forecast.target_level)
+    if forecast is not None and forecast.reached:
+        return (
+            f"XP only, {window}: level {level} is already reached on total XP. "
+            "Tasks are not included."
+        )
+    eta = None if forecast is None else forecast.eta
+    days = None if forecast is None else forecast.days
+    pace = None if forecast is None else forecast.pace_per_day
+    remaining = None if forecast is None else forecast.remaining
+    if (
+        eta is not None
+        and not pd.isna(eta)
+        and days is not None
+        and pace is not None
+        and not pd.isna(pace)
+        and remaining is not None
+    ):
+        day = pd.Timestamp(eta).strftime("%Y-%m-%d")
+        return (
+            f"XP only, {window}: level {level} on {day} ({int(days)} days) "
+            f"at {float(pace):,.0f} XP/day. Remaining {int(remaining):,} XP. "
+            "Tasks are not included."
+        )
+    if forecast is not None and forecast.note == "log again for a date":
+        return (
+            f"XP only, {window}: level {level} needs another XP log for a date. "
+            "Tasks are not included."
+        )
+    return f"XP only, {window}: level {level} has no date. Tasks are not included."
 
 
 def _reached_summary(reached: list[LevelSet]) -> str | None:

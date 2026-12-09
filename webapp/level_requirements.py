@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from webapp.metrics import is_overall_window
+
 LEVEL_REQUIREMENT_COLUMNS = ["requirement_id", "target_level", "label", "goal", "sort_order"]
 LEVEL_PROGRESS_COLUMNS = ["date", "account", "requirement_id", "value"]
 PROGRESS_TIMELINE_COLUMNS = ["date", "requirement_id", "label", "percent"]
@@ -40,6 +42,27 @@ class LevelSet:
     finish_days: int | None
     binding_label: str | None
     finish_note: str
+
+
+@dataclass(frozen=True)
+class AccountXpStanding:
+    level: int
+    total_xp: int
+    date: pd.Timestamp
+
+
+@dataclass(frozen=True)
+class XpLevelForecast:
+    target_level: int
+    current_level: int
+    current_total: int
+    goal_total: int | None
+    remaining: int | None
+    pace_per_day: float | None
+    eta: pd.Timestamp | None
+    days: int | None
+    note: str
+    reached: bool
 
 
 def _empty_requirements() -> pd.DataFrame:
@@ -218,7 +241,7 @@ def _daily_points(dates: pd.Series, values: pd.Series) -> list[tuple[pd.Timestam
 
 def _pace(
     observations: list[tuple[pd.Timestamp, int]],
-    window_days: int,
+    window_days: int | str,
     remaining: int,
 ) -> tuple[float | None, pd.Timestamp | None, str]:
     if remaining == 0:
@@ -237,16 +260,23 @@ def _pace(
         return None, None, "log again for a date"
 
     end_date, end_value = collapsed[-1]
-    cutoff = end_date - pd.Timedelta(days=int(window_days))
-    on_or_before_cutoff = [point for point in collapsed if point[0] <= cutoff]
-    if on_or_before_cutoff:
-        baseline_date, baseline_value = on_or_before_cutoff[-1]
-    else:
-        # A second log inside the window still sets a pace. Use the oldest earlier day.
+    if is_overall_window(window_days):
+        # Full history: oldest point strictly before the newest, with no cutoff.
         earlier = [point for point in collapsed if point[0] < end_date]
         if not earlier:
             return None, None, "log again for a date"
         baseline_date, baseline_value = earlier[0]
+    else:
+        cutoff = end_date - pd.Timedelta(days=int(window_days))
+        on_or_before_cutoff = [point for point in collapsed if point[0] <= cutoff]
+        if on_or_before_cutoff:
+            baseline_date, baseline_value = on_or_before_cutoff[-1]
+        else:
+            # A second log inside the window still sets a pace. Use the oldest earlier day.
+            earlier = [point for point in collapsed if point[0] < end_date]
+            if not earlier:
+                return None, None, "log again for a date"
+            baseline_date, baseline_value = earlier[0]
 
     days = int((end_date - baseline_date).days)
     if days <= 0:
@@ -338,7 +368,7 @@ def _scored_task(
     goal: int,
     sort_order: int,
     observations: list[tuple[pd.Timestamp, int]],
-    window_days: int,
+    window_days: int | str,
     count_while_locked: bool = False,
 ) -> RequirementRow:
     logged = observations[-1][1] if observations else None
@@ -394,7 +424,7 @@ def _xp_row(
     current_total: int,
     curve_totals: Mapping[int, int],
     observations: list[tuple[pd.Timestamp, int]],
-    window_days: int,
+    window_days: int | str,
 ) -> RequirementRow:
     xp_goal = 0 if goal is None else int(goal)
     start = _curve_total(curve_totals, target_level - 1)
@@ -476,6 +506,92 @@ def _resolve_as_of(as_of: pd.Timestamp | None, latest_date: pd.Timestamp) -> pd.
     return pd.Timestamp.now().normalize()
 
 
+def account_xp_standing(xp_history: pd.DataFrame, account: str) -> AccountXpStanding | None:
+    """Latest level, total XP, and snapshot date. None when that account has no XP history."""
+    history = _account_xp(xp_history, _clean_text(account))
+    if history.empty:
+        return None
+    latest = _latest_xp_row(history)
+    return AccountXpStanding(
+        level=int(latest["Lvl"]),
+        total_xp=int(latest["Total XP"]),
+        date=pd.Timestamp(latest["Date"]).normalize(),
+    )
+
+
+def forecast_xp_level(
+    *,
+    xp_history: pd.DataFrame,
+    curve_totals: Mapping[int, int],
+    account: str,
+    target_level: int,
+    window_days: int | str,
+    as_of: pd.Timestamp | None = None,
+) -> XpLevelForecast | None:
+    """None when the account has no XP history."""
+    standing = account_xp_standing(xp_history, account)
+    if standing is None:
+        return None
+
+    target = int(target_level)
+    current_level = int(standing.level)
+    current_total = int(standing.total_xp)
+    goal_total = _curve_total(curve_totals, target)
+    reached = current_level >= target or (goal_total is not None and current_total >= goal_total)
+    if reached:
+        return XpLevelForecast(
+            target_level=target,
+            current_level=current_level,
+            current_total=current_total,
+            goal_total=goal_total,
+            remaining=0 if goal_total is not None else None,
+            pace_per_day=None,
+            eta=None,
+            days=None,
+            note="",
+            reached=True,
+        )
+    if goal_total is None:
+        return XpLevelForecast(
+            target_level=target,
+            current_level=current_level,
+            current_total=current_total,
+            goal_total=None,
+            remaining=None,
+            pace_per_day=None,
+            eta=None,
+            days=None,
+            note="",
+            reached=False,
+        )
+
+    remaining = int(goal_total - current_total)
+    history = _account_xp(xp_history, _clean_text(account))
+    pace, eta, note = _pace(
+        _daily_points(history["Date"], history["Total XP"]),
+        window_days,
+        remaining,
+    )
+    eta_ts = None if eta is None else pd.Timestamp(eta)
+    if eta_ts is None:
+        days = None
+    else:
+        as_of_ts = _resolve_as_of(as_of, standing.date)
+        days = int(round((eta_ts - as_of_ts).total_seconds() / 86400.0))
+    return XpLevelForecast(
+        target_level=target,
+        current_level=current_level,
+        current_total=current_total,
+        goal_total=int(goal_total),
+        remaining=remaining,
+        pace_per_day=None if pace is None else float(pace),
+        eta=eta_ts,
+        days=days,
+        note=note,
+        reached=False,
+    )
+
+
 def build_level_sets(
     *,
     requirements: pd.DataFrame,
@@ -483,7 +599,7 @@ def build_level_sets(
     xp_history: pd.DataFrame,
     curve_totals: Mapping[int, int],
     account: str,
-    window_days: int,
+    window_days: int | str,
     as_of: pd.Timestamp | None = None,
     levels: list[int] | None = None,
     platinum: pd.DataFrame | None = None,

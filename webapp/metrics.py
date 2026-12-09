@@ -7,6 +7,7 @@ import re
 import pandas as pd
 
 WINDOW_DAYS_DEFAULT = 30
+WINDOW_OVERALL = "overall"
 BASELINE_MIN_WINDOWS_DEFAULT = 5
 
 
@@ -16,15 +17,28 @@ class XPAtResult:
     method: str | None
 
 
-def metric_suffix(window_days: int) -> str:
+def is_overall_window(value: object) -> bool:
+    return str(value).strip().lower() == WINDOW_OVERALL
+
+
+def metric_suffix(window_days: int | str) -> str:
+    if is_overall_window(window_days):
+        return WINDOW_OVERALL
     return f"{int(window_days)}d"
 
 
-def metric_col(base: str, window_days: int) -> str:
+def window_label(window: object, *, long: bool = False) -> str:
+    if is_overall_window(window):
+        return "Overall"
+    days = int(window)  # type: ignore[arg-type]
+    return f"{days} days" if long else f"{days}d"
+
+
+def metric_col(base: str, window_days: int | str) -> str:
     return f"{base}_{metric_suffix(window_days)}"
 
 
-def _window_col_map(window_days: int) -> dict[str, str]:
+def _window_col_map(window_days: int | str) -> dict[str, str]:
     return {
         "window_start": metric_col("window_start", window_days),
         "window_end": metric_col("window_end", window_days),
@@ -161,7 +175,7 @@ def xp_at(player_df: pd.DataFrame, target_date: pd.Timestamp) -> XPAtResult:
 
 def compute_player_windows(
     player_df: pd.DataFrame,
-    window_days: int = WINDOW_DAYS_DEFAULT,
+    window_days: int | str = WINDOW_DAYS_DEFAULT,
 ) -> pd.DataFrame:
     c = _window_col_map(window_days)
     cols = [
@@ -179,6 +193,41 @@ def compute_player_windows(
     ]
     if player_df.empty:
         return pd.DataFrame(columns=cols)
+
+    if is_overall_window(window_days):
+        # One history-wide row. Extra rows would be treated as prior windows.
+        d = player_df.copy().reset_index(drop=True)
+        d["_ord"] = d.index
+        d["Date"] = pd.to_datetime(d["Date"], errors="coerce")
+        d = d.dropna(subset=["Date"])
+        if not d.empty:
+            d["_day"] = d["Date"].dt.normalize()
+            d = d.sort_values(["_day", "Date", "_ord"], kind="mergesort")
+            d = d.drop_duplicates(subset=["_day"], keep="last")
+        if len(d) < 2:
+            return pd.DataFrame(columns=cols)
+        start_ts = pd.Timestamp(d.iloc[0]["Date"])
+        end_ts = pd.Timestamp(d.iloc[-1]["Date"])
+        span_days = (end_ts.normalize() - start_ts.normalize()).days
+        if span_days <= 0:
+            return pd.DataFrame(columns=cols)
+        start_xp = float(d.iloc[0]["Total XP"])
+        end_xp = float(d.iloc[-1]["Total XP"])
+        gain = end_xp - start_xp
+        row = {
+            "Spieler": str(d.iloc[0]["Spieler"]),
+            c["window_start"]: start_ts,
+            c["window_end"]: end_ts,
+            c["xp_start"]: start_xp,
+            c["xp_end"]: end_xp,
+            c["xp_gain"]: gain,
+            c["xp_per_day"]: gain / float(span_days),
+            "start_method": "exact",
+            "end_method": "exact",
+            "window_days": int(span_days),
+            c["eligible"]: True,
+        }
+        return pd.DataFrame([row], columns=cols)
 
     d = player_df.sort_values("Date").copy()
     player = str(d["Spieler"].iloc[0])
@@ -216,7 +265,7 @@ def compute_player_windows(
 
 def compute_player_kpis_window(
     xp_df: pd.DataFrame,
-    window_days: int = WINDOW_DAYS_DEFAULT,
+    window_days: int | str = WINDOW_DAYS_DEFAULT,
     baseline_min_windows: int = BASELINE_MIN_WINDOWS_DEFAULT,
 ) -> pd.DataFrame:
     c = _window_col_map(window_days)
@@ -325,7 +374,7 @@ def compute_player_kpis_window(
 def build_activity_pace_list(
     series_df: pd.DataFrame,
     accounts: Sequence[str],
-    window_days: int,
+    window_days: int | str,
     *,
     baseline_min_windows: int = BASELINE_MIN_WINDOWS_DEFAULT,
 ) -> pd.DataFrame:
@@ -407,18 +456,26 @@ def compute_player_kpis_30d(
 
 def _infer_suffix_from_metrics(metrics_df: pd.DataFrame) -> str | None:
     candidates: list[str] = []
-    pattern = re.compile(r"^xp_gain_(\d+d)$")
+    pattern = re.compile(rf"^xp_gain_(\d+d|{re.escape(WINDOW_OVERALL)})$")
     for col in metrics_df.columns:
         m = pattern.match(str(col))
         if m:
             candidates.append(m.group(1))
     if not candidates:
         return None
-    unique = sorted(set(candidates), key=lambda x: int(str(x).rstrip("d")))
+    unique = sorted(
+        set(candidates),
+        key=lambda suffix: (1, 0)
+        if suffix == WINDOW_OVERALL
+        else (0, int(str(suffix).rstrip("d"))),
+    )
     return unique[0]
 
 
-def recent_gain_table_from_metrics(metrics_df: pd.DataFrame, window_days: int = WINDOW_DAYS_DEFAULT) -> pd.DataFrame:
+def recent_gain_table_from_metrics(
+    metrics_df: pd.DataFrame,
+    window_days: int | str = WINDOW_DAYS_DEFAULT,
+) -> pd.DataFrame:
     cols = ["Spieler", "from_date", "to_date", "xp_gain", "xp_per_day"]
     if metrics_df.empty:
         return pd.DataFrame(columns=cols)

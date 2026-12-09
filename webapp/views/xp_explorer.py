@@ -12,7 +12,7 @@ def render_xp_explorer_section_view(
     show_personal_activity: bool = False,
     additional_subset_df: Any = None,
     show_global_activity_trends: bool = False,
-    activity_window_days: int = 7,
+    activity_window_days: int | str = 7,
     leader_preference_key: str | None = None,
 ) -> None:
     render_impl(

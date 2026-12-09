@@ -5,11 +5,16 @@ import unittest
 import pandas as pd
 
 from webapp.metrics import (
+    WINDOW_OVERALL,
     build_activity_pace_list,
     build_cumulative_gain_df,
     compute_player_kpis_30d,
     compute_player_kpis_window,
+    compute_player_windows,
+    is_overall_window,
+    metric_suffix,
     recent_gain_table_from_metrics,
+    window_label,
     xp_at,
 )
 
@@ -208,6 +213,166 @@ class MetricsTest(unittest.TestCase):
         empty = build_activity_pace_list(series, [], window_days=7)
         self.assertEqual(list(empty.columns), ["Account", "pace"])
         self.assertTrue(empty.empty)
+
+    def test_overall_window_token_labels(self):
+        self.assertEqual(WINDOW_OVERALL, "overall")
+        self.assertTrue(is_overall_window(" overall "))
+        self.assertTrue(is_overall_window("OVERALL"))
+        self.assertFalse(is_overall_window(7))
+        self.assertFalse(is_overall_window("30"))
+        self.assertEqual(metric_suffix(" OVERALL "), "overall")
+        self.assertEqual(metric_suffix(7), "7d")
+        self.assertEqual(metric_suffix(30), "30d")
+        self.assertEqual(window_label("overall"), "Overall")
+        self.assertEqual(window_label(" OVERALL ", long=True), "Overall")
+        self.assertEqual(window_label(7), "7d")
+        self.assertEqual(window_label(30, long=True), "30 days")
+
+    def test_overall_two_snapshots_span_pace_and_recent_table(self):
+        xp_df = _df(
+            [
+                ("2026-01-01", "A", 1000),
+                ("2026-01-11", "A", 1500),
+            ]
+        )
+        xp_df["Date"] = pd.to_datetime(xp_df["Date"], errors="coerce")
+        windows = compute_player_windows(xp_df, window_days="overall")
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(int(windows.iloc[0]["window_days"]), 10)
+        self.assertEqual(windows.iloc[0]["start_method"], "exact")
+        self.assertEqual(windows.iloc[0]["end_method"], "exact")
+
+        metrics = compute_player_kpis_window(xp_df, window_days="overall")
+        self.assertEqual(len(metrics), 1)
+        row = metrics.iloc[0]
+        self.assertEqual(float(row["xp_gain_overall"]), 500.0)
+        self.assertEqual(float(row["xp_per_day_overall"]), 50.0)
+        self.assertTrue(bool(row["eligible_overall"]))
+        self.assertFalse(bool(row["eligible_baseline_overall"]))
+        self.assertEqual(int(row["baseline_window_count_overall"]), 0)
+        self.assertTrue(pd.isna(row["delta_vs_baseline_overall"]))
+        self.assertTrue(pd.isna(row["pct_vs_baseline_overall"]))
+        self.assertTrue(pd.isna(row["baseline_xp_per_day_overall"]))
+        self.assertEqual(row["start_method"], "exact")
+        self.assertEqual(row["end_method"], "exact")
+
+        gain = recent_gain_table_from_metrics(metrics, window_days="overall")
+        self.assertEqual(len(gain), 1)
+        self.assertEqual(str(gain.iloc[0]["Spieler"]), "A")
+        self.assertEqual(pd.Timestamp(gain.iloc[0]["from_date"]).strftime("%Y-%m-%d"), "2026-01-01")
+        self.assertEqual(pd.Timestamp(gain.iloc[0]["to_date"]).strftime("%Y-%m-%d"), "2026-01-11")
+        self.assertEqual(float(gain.iloc[0]["xp_gain"]), 500.0)
+        self.assertEqual(float(gain.iloc[0]["xp_per_day"]), 50.0)
+
+        pace = build_activity_pace_list(
+            pd.DataFrame(
+                {
+                    "date": ["2026-01-01", "2026-01-11"],
+                    "account": ["A", "A"],
+                    "value": [1000, 1500],
+                }
+            ),
+            ["A"],
+            window_days="overall",
+        )
+        self.assertEqual(float(pace.iloc[0]["pace"]), 50.0)
+
+    def test_overall_single_snapshot_is_ineligible(self):
+        xp_df = _df([("2026-01-01", "A", 1000)])
+        xp_df["Date"] = pd.to_datetime(xp_df["Date"], errors="coerce")
+        metrics = compute_player_kpis_window(xp_df, window_days="overall")
+        self.assertEqual(len(metrics), 1)
+        row = metrics.iloc[0]
+        self.assertFalse(bool(row["eligible_overall"]))
+        self.assertTrue(pd.isna(row["xp_gain_overall"]))
+        self.assertTrue(pd.isna(row["xp_per_day_overall"]))
+        gain = recent_gain_table_from_metrics(metrics, window_days="overall")
+        self.assertTrue(gain.empty)
+
+    def test_overall_same_calendar_day_is_ineligible(self):
+        xp_df = _df(
+            [
+                ("2026-01-01 08:00", "A", 1000),
+                ("2026-01-01 20:00", "A", 1800),
+            ]
+        )
+        xp_df["Date"] = pd.to_datetime(xp_df["Date"], errors="coerce")
+        self.assertEqual(int(xp_df["Date"].notna().sum()), 2)
+        self.assertEqual(int(xp_df["Date"].dt.normalize().nunique()), 1)
+        metrics = compute_player_kpis_window(xp_df, window_days="overall")
+        self.assertEqual(len(metrics), 1)
+        row = metrics.iloc[0]
+        self.assertFalse(bool(row["eligible_overall"]))
+        self.assertTrue(pd.isna(row["xp_gain_overall"]))
+        self.assertTrue(pd.isna(row["xp_per_day_overall"]))
+
+    def test_overall_duplicate_start_day_keeps_last_value(self):
+        timed = _df(
+            [
+                ("2026-01-01 08:00", "A", 1000),
+                ("2026-01-01 23:00", "A", 400),
+                ("2026-01-11 00:00", "A", 900),
+            ]
+        )
+        timed["Date"] = pd.to_datetime(timed["Date"], errors="coerce")
+        self.assertEqual(int(timed["Date"].notna().sum()), 3)
+        timed_metrics = compute_player_kpis_window(timed, window_days="overall")
+        timed_row = timed_metrics.iloc[0]
+        self.assertEqual(float(timed_row["xp_start_overall"]), 400.0)
+        self.assertEqual(float(timed_row["xp_end_overall"]), 900.0)
+        self.assertEqual(float(timed_row["xp_gain_overall"]), 500.0)
+        self.assertEqual(float(timed_row["xp_per_day_overall"]), 50.0)
+        self.assertTrue(bool(timed_row["eligible_overall"]))
+        self.assertEqual(len(compute_player_windows(timed, window_days="overall")), 1)
+
+        tied = _df(
+            [
+                ("2026-01-01", "A", 1000),
+                ("2026-01-01", "A", 400),
+                ("2026-01-11", "A", 900),
+            ]
+        )
+        tied["Date"] = pd.to_datetime(tied["Date"], errors="coerce")
+        tied_row = compute_player_kpis_window(tied, window_days="overall").iloc[0]
+        self.assertEqual(float(tied_row["xp_start_overall"]), 400.0)
+        self.assertEqual(float(tied_row["xp_gain_overall"]), 500.0)
+        self.assertEqual(float(tied_row["xp_per_day_overall"]), 50.0)
+
+    def test_infer_suffix_recognizes_overall_and_prefers_numeric(self):
+        overall_only = pd.DataFrame(
+            {
+                "Spieler": ["A"],
+                "eligible_overall": [True],
+                "xp_gain_overall": [500.0],
+                "xp_per_day_overall": [50.0],
+                "window_start_overall": [pd.Timestamp("2026-01-01")],
+                "window_end_overall": [pd.Timestamp("2026-01-11")],
+            }
+        )
+        inferred = recent_gain_table_from_metrics(overall_only, window_days=7)
+        self.assertEqual(len(inferred), 1)
+        self.assertEqual(float(inferred.iloc[0]["xp_gain"]), 500.0)
+        self.assertEqual(float(inferred.iloc[0]["xp_per_day"]), 50.0)
+
+        both = overall_only.copy()
+        both["xp_gain_7d"] = [70.0]
+        both["xp_per_day_7d"] = [10.0]
+        both["window_start_7d"] = [pd.Timestamp("2026-01-04")]
+        both["window_end_7d"] = [pd.Timestamp("2026-01-11")]
+        both["eligible_7d"] = [True]
+        both["xp_gain_30d"] = [300.0]
+        both["xp_per_day_30d"] = [10.0]
+        both["window_start_30d"] = [pd.Timestamp("2025-12-12")]
+        both["window_end_30d"] = [pd.Timestamp("2026-01-11")]
+        both["eligible_30d"] = [True]
+
+        preferred = recent_gain_table_from_metrics(both, window_days=14)
+        self.assertEqual(float(preferred.iloc[0]["xp_gain"]), 70.0)
+        self.assertEqual(pd.Timestamp(preferred.iloc[0]["from_date"]).strftime("%Y-%m-%d"), "2026-01-04")
+
+        explicit = recent_gain_table_from_metrics(both, window_days="overall")
+        self.assertEqual(float(explicit.iloc[0]["xp_gain"]), 500.0)
+        self.assertEqual(pd.Timestamp(explicit.iloc[0]["from_date"]).strftime("%Y-%m-%d"), "2026-01-01")
 
 
 if __name__ == "__main__":

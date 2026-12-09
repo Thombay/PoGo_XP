@@ -21,6 +21,9 @@ class UiPreferencesTest(unittest.TestCase):
         self.assertEqual(normalize_dashboard_window_days("7d", fallback=30), 7)
         self.assertEqual(normalize_dashboard_window_days("30", fallback=7), 30)
         self.assertEqual(normalize_dashboard_window_days("14d", fallback=30), 30)
+        self.assertEqual(normalize_dashboard_window_days("overall", fallback=30), "overall")
+        self.assertEqual(normalize_dashboard_window_days("Overall", fallback=7), "overall")
+        self.assertEqual(normalize_dashboard_window_days("14d", fallback="overall"), "overall")
 
     def test_dashboard_window_days_round_trip(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -30,8 +33,19 @@ class UiPreferencesTest(unittest.TestCase):
             save_dashboard_window_days(7, path=path)
 
             prefs = load_ui_preferences(path)
-            self.assertEqual(prefs.get(UI_PREF_DASHBOARD_WINDOW_DAYS), 7)
+            stored_window = prefs.get(UI_PREF_DASHBOARD_WINDOW_DAYS)
+            self.assertEqual(stored_window, 7)
+            self.assertIsInstance(stored_window, int)
+            self.assertNotIsInstance(stored_window, str)
             self.assertEqual(load_saved_dashboard_window_days(30, path=path), 7)
+
+            save_dashboard_window_days("overall", path=path)
+
+            prefs = load_ui_preferences(path)
+            stored_overall = prefs.get(UI_PREF_DASHBOARD_WINDOW_DAYS)
+            self.assertEqual(stored_overall, "overall")
+            self.assertIsInstance(stored_overall, str)
+            self.assertEqual(load_saved_dashboard_window_days(30, path=path), "overall")
 
     def test_dashboard_gap_leader_round_trip_by_group(self):
         with tempfile.TemporaryDirectory() as tmpdir:

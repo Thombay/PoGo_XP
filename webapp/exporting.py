@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import subprocess
 import sys
@@ -10,6 +11,8 @@ from typing import Callable, Sequence
 
 import pandas as pd
 import plotly.graph_objects as go
+
+from webapp.metrics import WINDOW_OVERALL, is_overall_window, window_label
 
 
 def _format_export_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -283,13 +286,34 @@ sys.stdout.buffer.write(out)
     return bytes(proc.stdout or b""), None
 
 
+def _normalize_export_window(value: object) -> int | str:
+    if is_overall_window(value):
+        return WINDOW_OVERALL
+    return int(value)
+
+
+def _export_window_sequence(
+    window_days: object,
+    dashboard_window_options: Sequence[int | str],
+) -> tuple[int | str, list[int | str]]:
+    default_window = _normalize_export_window(window_days)
+    export_windows: list[int | str] = [_normalize_export_window(option) for option in dashboard_window_options]
+    if default_window not in export_windows:
+        numeric_only = isinstance(default_window, int) and all(isinstance(option, int) for option in export_windows)
+        if numeric_only:
+            export_windows = sorted(set(export_windows + [default_window]))
+        else:
+            export_windows.append(default_window)
+    return default_window, export_windows
+
+
 def build_dashboard_export_html(
     dashboard_title: str,
     selected_group: str,
     export_mode: str,
-    window_days: int,
-    dashboard_window_options: Sequence[int],
-    build_payload_for_window: Callable[[int], dict[str, object]],
+    window_days: int | str,
+    dashboard_window_options: Sequence[int | str],
+    build_payload_for_window: Callable[[int | str], dict[str, object]],
     sort_legend_by_latest_y: Callable[[go.Figure | None], None],
 ) -> str:
     def _render_payload_block(payload: dict[str, object], include_js: bool, mode: str) -> tuple[str, bool]:
@@ -403,14 +427,11 @@ def build_dashboard_export_html(
     default_theme_mode = "dark" if str(export_mode).strip().lower() == "dark" else "light"
     default_theme_label = "Dark" if default_theme_mode == "dark" else "Light"
 
-    default_window = int(window_days)
-    export_windows = [int(w) for w in dashboard_window_options]
-    if default_window not in export_windows:
-        export_windows = sorted(set(export_windows + [default_window]))
+    default_window, export_windows = _export_window_sequence(window_days, dashboard_window_options)
 
-    payloads_by_window: dict[int, dict[str, object]] = {}
+    payloads_by_window: dict[int | str, dict[str, object]] = {}
     for w in export_windows:
-        payloads_by_window[w] = build_payload_for_window(int(w))
+        payloads_by_window[w] = build_payload_for_window(w)
 
     base_payload = payloads_by_window.get(default_window) or payloads_by_window[export_windows[0]]
     accounts_text = str(base_payload["accounts_text"])
@@ -419,14 +440,15 @@ def build_dashboard_export_html(
     include_js = True
     window_panes: list[str] = []
     for w in export_windows:
+        dom_token = str(w)
         for theme_mode in ["dark", "light"]:
             block_html, include_js = _render_payload_block(payloads_by_window[w], include_js=include_js, mode=theme_mode)
-            display_mode = "block" if int(w) == int(default_window) and theme_mode == default_theme_mode else "none"
+            display_mode = "block" if w == default_window and theme_mode == default_theme_mode else "none"
             window_panes.append(
                 (
                     f"<div class='window-pane theme-pane' "
-                    f"id='window-pane-{int(w)}-{theme_mode}' "
-                    f"data-window='{int(w)}' data-theme='{theme_mode}' "
+                    f"id='window-pane-{dom_token}-{theme_mode}' "
+                    f"data-window='{dom_token}' data-theme='{theme_mode}' "
                     f"style='display:{display_mode};'>{block_html}</div>"
                 )
             )
@@ -434,12 +456,17 @@ def build_dashboard_export_html(
     window_buttons = "".join(
         [
             (
-                f"<button type='button' class='window-btn' id='window-btn-{int(w)}' "
-                f"onclick='setWindow({int(w)})'>{int(w)}d</button>"
+                f"<button type='button' class='window-btn' id='window-btn-{str(w)}' "
+                f"onclick=\"setWindow('{str(w)}')\">{escape(window_label(w))}</button>"
             )
             for w in export_windows
         ]
     )
+    export_windows_js = json.dumps([str(w) for w in export_windows])
+    active_window_js = json.dumps(str(default_window))
+    overall_token_js = json.dumps(str(WINDOW_OVERALL))
+    overall_label_js = json.dumps(window_label(WINDOW_OVERALL))
+    default_window_label = escape(window_label(default_window))
     theme_buttons = "".join(
         [
             "<button type='button' class='theme-btn' id='theme-btn-dark' onclick=\"setTheme('dark')\">Dark</button>",
@@ -532,7 +559,7 @@ def build_dashboard_export_html(
   <h1>{escape(dashboard_title)}</h1>
   <div class="meta">
     <p><strong>Group:</strong> {escape(selected_group)}</p>
-    <p><strong>Window:</strong> <span id="window-value">{int(default_window)}d</span></p>
+    <p><strong>Window:</strong> <span id="window-value">{default_window_label}</span></p>
     <p><strong>Theme:</strong> <span id="theme-value">{default_theme_label}</span></p>
     <p><strong>Accounts:</strong> {escape(accounts_text)}</p>
     <p><strong>Generated:</strong> {escape(generated_at)}</p>
@@ -548,9 +575,9 @@ def build_dashboard_export_html(
   {''.join(window_panes)}
   </div>
   <script>
-    const exportWindows = [{", ".join(str(int(w)) for w in export_windows)}];
+    const exportWindows = {export_windows_js};
     const exportThemes = ["dark", "light"];
-    let activeWindow = {int(default_window)};
+    let activeWindow = {active_window_js};
     let activeTheme = "{default_theme_mode}";
     function paneId(windowDays, themeMode) {{
       return `window-pane-${{windowDays}}-${{themeMode}}`;
@@ -573,10 +600,10 @@ def build_dashboard_export_html(
     function renderState() {{
       exportWindows.forEach((w) => {{
         const winBtn = document.getElementById(`window-btn-${{w}}`);
-        if (winBtn) winBtn.classList.toggle("active", Number(w) === Number(activeWindow));
+        if (winBtn) winBtn.classList.toggle("active", String(w) === String(activeWindow));
         exportThemes.forEach((t) => {{
           const pane = document.getElementById(paneId(w, t));
-          const active = Number(w) === Number(activeWindow) && t === activeTheme;
+          const active = String(w) === String(activeWindow) && t === activeTheme;
           if (pane) pane.style.display = active ? "block" : "none";
         }});
       }});
@@ -585,7 +612,7 @@ def build_dashboard_export_html(
         if (themeBtn) themeBtn.classList.toggle("active", t === activeTheme);
       }});
       const windowLabel = document.getElementById("window-value");
-      if (windowLabel) windowLabel.textContent = `${{activeWindow}}d`;
+      if (windowLabel) windowLabel.textContent = String(activeWindow) === {overall_token_js} ? {overall_label_js} : `${{activeWindow}}d`;
       const themeLabel = document.getElementById("theme-value");
       if (themeLabel) themeLabel.textContent = activeTheme === "dark" ? "Dark" : "Light";
       if (window.requestAnimationFrame) {{
@@ -596,7 +623,7 @@ def build_dashboard_export_html(
       window.setTimeout(() => resizePlotsInPane(activeWindow, activeTheme), 60);
     }}
     function setWindow(windowDays) {{
-      activeWindow = Number(windowDays);
+      activeWindow = String(windowDays);
       renderState();
     }}
     function setTheme(themeMode) {{
@@ -617,8 +644,8 @@ def build_dashboard_export_png(
     dashboard_title: str,
     selected_group: str,
     export_mode: str,
-    window_days: int,
-    build_payload_for_window: Callable[[int], dict[str, object]],
+    window_days: int | str,
+    build_payload_for_window: Callable[[int | str], dict[str, object]],
     sort_legend_by_latest_y: Callable[[go.Figure | None], None],
 ) -> tuple[bytes | None, str | None]:
     try:
@@ -626,7 +653,8 @@ def build_dashboard_export_png(
     except Exception:
         return None, "Picture export requires `Pillow`. Install dependencies and retry."
 
-    payload = build_payload_for_window(int(window_days))
+    window_token = _normalize_export_window(window_days)
+    payload = build_payload_for_window(window_token)
     theme = _export_theme(export_mode)
     chart_items: list[tuple[str, go.Figure | None]] = payload["chart_items"]
     sections_data: list[tuple[str, pd.DataFrame]] = payload["sections"]
@@ -997,7 +1025,7 @@ def build_dashboard_export_png(
     blocks: list["Image.Image"] = []
     header_lines = [
         f"Group: {selected_group}",
-        f"Window: {int(window_days)}d",
+        f"Window: {window_label(window_token)}",
         f"Export Mode: {theme['name']}",
         f"Accounts: {accounts_text}",
         f"Generated: {generated_at}",

@@ -12,15 +12,19 @@ from webapp.level_requirements import (
     LEVEL_REQUIREMENT_COLUMNS,
     REQUIREMENT_LEVELS,
     XP_REQUIREMENT_ID,
+    AccountXpStanding,
     LevelSet,
     RequirementRow,
+    XpLevelForecast,
+    account_xp_standing,
     active_progress_timeline,
     build_level_sets,
-    other_account_names,
-    progression_start_date,
+    forecast_xp_level,
     is_platinum_requirement,
     load_level_requirement_progress,
     load_level_requirements,
+    other_account_names,
+    progression_start_date,
     set_status,
     upsert_level_requirement_progress,
 )
@@ -65,7 +69,7 @@ def _build(
     curve: dict[int, int],
     *,
     account: str = "Thombay",
-    window_days: int = 7,
+    window_days: int | str = 7,
     as_of: pd.Timestamp | None = None,
     levels: list[int] | None = None,
     platinum: pd.DataFrame | None = None,
@@ -423,6 +427,86 @@ class LevelRequirementsTest(unittest.TestCase):
         self.assertEqual(finished.binding_label, "XP")
         self.assertEqual(finished.finish_note, "")
         self.assertEqual(finished.finish_days, 38)
+
+    def test_overall_pace_uses_first_and_last_log(self):
+        requirements = _requirements([("explore_km_78", 78, "Explore km", 180, 1)])
+        progress = _progress(
+            [
+                ("2026-01-01", "Thombay", "explore_km_78", 0),
+                ("2026-01-10", "Thombay", "explore_km_78", 20),
+                ("2026-01-14", "Thombay", "explore_km_78", 50),
+                ("2026-01-17", "Thombay", "explore_km_78", 90),
+            ]
+        )
+        xp = _xp([("2026-01-17", "Thombay", 77, 1_000, 1_000)])
+        overall = _row(
+            _build(requirements, progress, xp, SIMPLE_CURVE, window_days="overall")[0],
+            "explore_km_78",
+        )
+        week = _row(
+            _build(requirements, progress, xp, SIMPLE_CURVE, window_days=7)[0],
+            "explore_km_78",
+        )
+        # Jan 1 → Jan 17 is 16 days and 90 points. The 7-day cutoff is Jan 10 (20 → 90).
+        # Jan 14 sits inside that window and would be a third, different pace.
+        self.assertEqual(overall.pace_per_day, 90 / 16)
+        self.assertEqual(overall.eta, pd.Timestamp("2026-02-02"))
+        self.assertEqual(overall.note, "")
+        self.assertEqual(week.pace_per_day, 10.0)
+        self.assertEqual(week.eta, pd.Timestamp("2026-01-26"))
+        self.assertNotEqual(overall.pace_per_day, 40 / 3)
+
+        flat = _row(
+            _build(
+                requirements,
+                _progress(
+                    [
+                        ("2026-01-01", "Thombay", "explore_km_78", 10),
+                        ("2026-01-17", "Thombay", "explore_km_78", 10),
+                    ]
+                ),
+                xp,
+                SIMPLE_CURVE,
+                window_days="overall",
+            )[0],
+            "explore_km_78",
+        )
+        self.assertIsNone(flat.pace_per_day)
+        self.assertIsNone(flat.eta)
+        self.assertEqual(flat.note, "no date")
+
+        falling = _row(
+            _build(
+                requirements,
+                _progress(
+                    [
+                        ("2026-01-01", "Thombay", "explore_km_78", 40),
+                        ("2026-01-17", "Thombay", "explore_km_78", 10),
+                    ]
+                ),
+                xp,
+                SIMPLE_CURVE,
+                window_days="overall",
+            )[0],
+            "explore_km_78",
+        )
+        self.assertIsNone(falling.pace_per_day)
+        self.assertIsNone(falling.eta)
+        self.assertEqual(falling.note, "no date")
+
+        single = _row(
+            _build(
+                requirements,
+                _progress([("2026-01-17", "Thombay", "explore_km_78", 10)]),
+                xp,
+                SIMPLE_CURVE,
+                window_days="overall",
+            )[0],
+            "explore_km_78",
+        )
+        self.assertIsNone(single.pace_per_day)
+        self.assertIsNone(single.eta)
+        self.assertEqual(single.note, "log again for a date")
 
     def test_pace_baseline_is_newest_on_or_before_cutoff(self):
         sets = _build(
@@ -875,6 +959,226 @@ class LevelRequirementsTest(unittest.TestCase):
         self.assertEqual(_level(sets, 65).status, "reached")
         self.assertEqual(_level(sets, 67).status, "locked")
         self.assertEqual(_level(sets, 2).status, "reached")
+
+    def test_forecast_known_seven_day_xp_to_level_78(self):
+        xp = _xp(
+            [
+                ("2026-09-21", "Thombay", 77, 5_265_047, 163_618_047),
+                ("2026-09-28", "Thombay", 77, 6_616_112, 164_969_112),
+            ]
+        )
+        as_of = pd.Timestamp("2026-09-28")
+        standing = account_xp_standing(xp, "Thombay")
+        self.assertEqual(
+            standing,
+            AccountXpStanding(level=77, total_xp=164_969_112, date=as_of),
+        )
+        forecast = forecast_xp_level(
+            xp_history=xp,
+            curve_totals=REAL_CURVE,
+            account="Thombay",
+            target_level=78,
+            window_days=7,
+            as_of=as_of,
+        )
+        self.assertIsInstance(forecast, XpLevelForecast)
+        assert forecast is not None
+        self.assertEqual(forecast.remaining, 7_383_888)
+        self.assertEqual(forecast.pace_per_day, 1_351_065 / 7)
+        self.assertIsNotNone(forecast.eta)
+        assert forecast.eta is not None
+        self.assertEqual(forecast.eta.normalize(), pd.Timestamp("2026-11-05"))
+        expected_eta = as_of + pd.Timedelta(days=7_383_888 / (1_351_065 / 7))
+        self.assertEqual(forecast.eta, expected_eta)
+        xp_row = _row(
+            _build(
+                _requirements([("buddy_hearts_78", 78, "Earn hearts with your buddy", 400, 1)]),
+                _progress([]),
+                xp,
+                REAL_CURVE,
+                window_days=7,
+                as_of=as_of,
+            )[0],
+            XP_REQUIREMENT_ID,
+        )
+        self.assertEqual(forecast.eta, xp_row.eta)
+        self.assertEqual(forecast.days, 38)
+        self.assertFalse(forecast.reached)
+        self.assertEqual(forecast.note, "")
+
+    def test_forecast_known_seven_day_xp_to_level_80(self):
+        xp = _xp(
+            [
+                ("2026-09-21", "Thombay", 77, 5_265_047, 163_618_047),
+                ("2026-09-28", "Thombay", 77, 6_616_112, 164_969_112),
+            ]
+        )
+        as_of = pd.Timestamp("2026-09-28")
+        level_78 = forecast_xp_level(
+            xp_history=xp,
+            curve_totals=REAL_CURVE,
+            account="Thombay",
+            target_level=78,
+            window_days=7,
+            as_of=as_of,
+        )
+        level_80 = forecast_xp_level(
+            xp_history=xp,
+            curve_totals=REAL_CURVE,
+            account="Thombay",
+            target_level=80,
+            window_days=7,
+            as_of=as_of,
+        )
+        assert level_78 is not None and level_80 is not None
+        self.assertEqual(level_80.remaining, 203_353_000 - 164_969_112)
+        self.assertEqual(level_80.remaining, 38_383_888)
+        self.assertEqual(level_80.pace_per_day, level_78.pace_per_day)
+        self.assertEqual(level_80.pace_per_day, 1_351_065 / 7)
+        self.assertIsNotNone(level_78.eta)
+        self.assertIsNotNone(level_80.eta)
+        assert level_78.eta is not None and level_80.eta is not None
+        self.assertGreater(level_80.eta, level_78.eta)
+        self.assertFalse(level_80.reached)
+
+    def test_forecast_windows_disagree_on_long_history(self):
+        xp = _xp(
+            [
+                ("2025-06-01", "Thombay", 77, 0, 0),
+                ("2025-12-20", "Thombay", 77, 0, 10_000),
+                ("2026-01-20", "Thombay", 77, 0, 20_000),
+                ("2026-02-01", "Thombay", 77, 0, 32_000),
+            ]
+        )
+        curve = {77: 0, 78: 100_000}
+        as_of = pd.Timestamp("2026-02-01")
+
+        def forecast_for(window_days: int | str) -> XpLevelForecast:
+            forecast = forecast_xp_level(
+                xp_history=xp,
+                curve_totals=curve,
+                account="Thombay",
+                target_level=78,
+                window_days=window_days,
+                as_of=as_of,
+            )
+            assert forecast is not None
+            return forecast
+
+        week = forecast_for(7)
+        month = forecast_for(30)
+        overall = forecast_for("overall")
+        # Jan 20 → Feb 1 is 12_000 XP over 12 days. The 30-day cutoff is Jan 2, so Dec 20
+        # is the baseline. Overall uses the oldest point, Jun 1.
+        self.assertEqual(week.pace_per_day, 12_000 / 12)
+        month_days = (pd.Timestamp("2026-02-01") - pd.Timestamp("2025-12-20")).days
+        overall_days = (pd.Timestamp("2026-02-01") - pd.Timestamp("2025-06-01")).days
+        self.assertEqual(month.pace_per_day, (32_000 - 10_000) / month_days)
+        self.assertEqual(overall.pace_per_day, 32_000 / overall_days)
+        paces = (week.pace_per_day, month.pace_per_day, overall.pace_per_day)
+        etas = (week.eta, month.eta, overall.eta)
+        self.assertEqual(len(set(paces)), 3)
+        self.assertEqual(len(set(etas)), 3)
+        self.assertTrue(all(eta is not None for eta in etas))
+
+    def test_forecast_already_reached(self):
+        at_goal = forecast_xp_level(
+            xp_history=_xp([("2026-09-28", "Thombay", 78, 0, SIMPLE_CURVE[78])]),
+            curve_totals=SIMPLE_CURVE,
+            account="Thombay",
+            target_level=78,
+            window_days=7,
+        )
+        above_goal = forecast_xp_level(
+            xp_history=_xp([("2026-09-28", "Thombay", 78, 0, SIMPLE_CURVE[78] + 500)]),
+            curve_totals=SIMPLE_CURVE,
+            account="Thombay",
+            target_level=78,
+            window_days=7,
+        )
+        higher_level = forecast_xp_level(
+            xp_history=_xp(
+                [
+                    ("2026-09-21", "Thombay", 79, 0, 100),
+                    ("2026-09-28", "Thombay", 80, 0, 500),
+                ]
+            ),
+            curve_totals=SIMPLE_CURVE,
+            account="Thombay",
+            target_level=78,
+            window_days=7,
+        )
+        for forecast in (at_goal, above_goal, higher_level):
+            assert forecast is not None
+            self.assertTrue(forecast.reached)
+            self.assertIsNone(forecast.eta)
+            self.assertIsNone(forecast.days)
+            self.assertIsNone(forecast.pace_per_day)
+            self.assertEqual(forecast.note, "")
+            self.assertEqual(forecast.remaining, 0)
+            self.assertEqual(forecast.goal_total, SIMPLE_CURVE[78])
+        assert higher_level is not None
+        self.assertEqual(higher_level.current_level, 80)
+        self.assertLess(higher_level.current_total, SIMPLE_CURVE[78])
+
+    def test_forecast_single_snapshot_has_no_date(self):
+        forecast = forecast_xp_level(
+            xp_history=_xp([("2026-09-28", "Thombay", 77, 1, 100)]),
+            curve_totals=SIMPLE_CURVE,
+            account="Thombay",
+            target_level=78,
+            window_days=7,
+        )
+        assert forecast is not None
+        self.assertEqual(forecast.note, "log again for a date")
+        self.assertIsNone(forecast.eta)
+        self.assertIsNone(forecast.days)
+        self.assertIsNone(forecast.pace_per_day)
+        self.assertFalse(forecast.reached)
+
+    def test_forecast_flat_pace_has_no_date(self):
+        forecast = forecast_xp_level(
+            xp_history=_xp(
+                [
+                    ("2026-09-21", "Thombay", 77, 1, 100),
+                    ("2026-09-28", "Thombay", 77, 1, 100),
+                ]
+            ),
+            curve_totals=SIMPLE_CURVE,
+            account="Thombay",
+            target_level=78,
+            window_days=7,
+        )
+        assert forecast is not None
+        self.assertEqual(forecast.note, "no date")
+        self.assertIsNone(forecast.eta)
+        self.assertIsNone(forecast.days)
+        self.assertIsNone(forecast.pace_per_day)
+        self.assertFalse(forecast.reached)
+
+    def test_forecast_unknown_account_or_empty_history_is_none(self):
+        other = _xp([("2026-09-28", "Cerius", 77, 1, 1)])
+        empty = _xp([])
+        self.assertIsNone(account_xp_standing(other, "Thombay"))
+        self.assertIsNone(account_xp_standing(empty, "Thombay"))
+        self.assertIsNone(
+            forecast_xp_level(
+                xp_history=other,
+                curve_totals=SIMPLE_CURVE,
+                account="Thombay",
+                target_level=78,
+                window_days=7,
+            )
+        )
+        self.assertIsNone(
+            forecast_xp_level(
+                xp_history=empty,
+                curve_totals=SIMPLE_CURVE,
+                account="Thombay",
+                target_level=78,
+                window_days=7,
+            )
+        )
 
 
 if __name__ == "__main__":

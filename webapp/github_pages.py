@@ -261,9 +261,9 @@ def publish_site_dir_to_gh_pages(
 def publish_html_to_github_pages(
     *,
     targets: list[dict[str, Any]],
-    build_html: Callable[[str, str, str, int], str],
+    build_html: Callable[[str, str, str, int | str], str],
     export_mode: str,
-    window_days: int,
+    window_days: int | str,
     site_dir: Path,
     pages_config: GithubPagesConfig | None = None,
     push: bool = True,
