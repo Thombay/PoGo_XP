@@ -161,7 +161,7 @@ def _refuse_unread_screenshot_fields(
         warnings.append(f"{account}: XP bar could not be read, so it was left blank.")
     elif not keep_level_80_xp and xp_bar is not None and xp_to_next_by_level is not None and level is not None:
         expected = xp_to_next_by_level.get(int(level))
-        if expected is not None and int(parsed.xp_to_next if parsed.xp_to_next is not None else -1) != int(expected):
+        if expected is not None and parsed.xp_to_next is not None and int(parsed.xp_to_next) != int(expected):
             refused.add("xp_bar")
             warnings.append(
                 f"{account}: XP bar {int(xp_bar):,} / {int(parsed.xp_to_next or 0):,} does not match level {int(level)} "
@@ -423,7 +423,7 @@ def _parse_level(text: str) -> int | None:
         value = int(matches[-1].group(1))
         if 1 <= value <= 80:
             return value
-    match = re.search(rf"\blevel\b\s+{standalone}", stripped, flags=re.IGNORECASE)
+    match = re.search(rf"(?<![A-Za-z])level\s*{standalone}", stripped, flags=re.IGNORECASE)
     if match:
         value = int(match.group(1))
         if 1 <= value <= 80:
@@ -443,15 +443,36 @@ def _parse_xp_pair(text: str) -> tuple[int | None, int | None]:
     if match is None:
         match = _XP_GLUED_RE.search(text)
         if match is None:
-            return None, None
+            return _parse_suffixed_xp(text)
         raw = match.group(0)
         split = re.match(r"(\d{1,3}(?:,\d{3})+)(\d{1,3}(?:,\d{3})+)", raw)
         if split is None:
-            return None, None
+            return _parse_suffixed_xp(text)
         return _parse_int_us(split.group(1)), _parse_int_us(split.group(2))
     left = _parse_int_us(match.group(1))
     right = _parse_int_us(match.group(2))
     return left, right
+
+
+def _parse_suffixed_xp(text: str) -> tuple[int | None, int | None]:
+    header = text
+    activity = re.search(r"total\s*activity|battles\s*won", text, flags=re.IGNORECASE)
+    if activity:
+        header = text[: activity.start()]
+    matches = list(re.finditer(r"([0-9][0-9.,]{1,})\s*XP\b", header, flags=re.IGNORECASE))
+    if not matches:
+        return None, None
+    value = _parse_grouped_xp(matches[-1].group(1))
+    if value is None:
+        return None, None
+    return value, None
+
+
+def _parse_grouped_xp(raw: str) -> int | None:
+    compact = re.sub(r"\s+", "", str(raw))
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", compact):
+        return int(re.sub(r"[.,]", "", compact))
+    return _parse_int_us(compact)
 
 
 def _parse_max_level_xp(text: str) -> tuple[int | None, int | None]:
@@ -528,6 +549,8 @@ def _parse_activity_metrics(text: str) -> dict[str, float | None]:
             nearby = adjacent(idx)
             if nearby:
                 assign("distance_walked", nearby[0])
+    if not any(label_indexes[kind] for kind in assigned):
+        return assigned
     unused_nums = [i for i, token in enumerate(tokens) if token[0] == "num" and i not in used]
     if assigned["distance_walked"] is None:
         for idx in unused_nums:

@@ -26,13 +26,14 @@ def select_settled_frame_indexes(
     settle_mad: float = 12.0,
     duplicate_mad: float = 2.0,
 ) -> list[int]:
+    regions = [_profile_text_region(frame) for frame in frames]
     settled: list[int] = []
-    for index in range(1, len(frames)):
-        if _mean_absolute_difference(frames[index], frames[index - 1]) <= settle_mad:
+    for index in range(1, len(regions)):
+        if _mean_absolute_difference(regions[index], regions[index - 1]) <= settle_mad:
             settled.append(index)
     kept: list[int] = []
     for index in settled:
-        if not kept or _mean_absolute_difference(frames[index], frames[kept[-1]]) > duplicate_mad:
+        if not kept or _mean_absolute_difference(regions[index], regions[kept[-1]]) > duplicate_mad:
             kept.append(index)
     return kept
 
@@ -256,6 +257,19 @@ def fill_xp_inputs_from_screenshots_and_recordings(
     return report
 
 
+def _profile_text_region(frame: object) -> object:
+    """Bottom of the profile, which stays still while the buddy animates."""
+    import numpy as np
+
+    array = np.asarray(frame)
+    if array.ndim < 2 or array.shape[0] < 2:
+        return array
+    start = int(array.shape[0] * 0.60)
+    if start >= array.shape[0]:
+        return array
+    return array[start:]
+
+
 def _mean_absolute_difference(left: object, right: object) -> float:
     import numpy as np
 
@@ -338,7 +352,7 @@ def _choose_xp_pair(
         xp_bar, xp_to_next = pairs[-1]
         return xp_bar, xp_to_next, []
     expected = int(xp_to_next_by_level[int(level)])
-    matching = [pair for pair in pairs if pair[1] is not None and int(pair[1]) == expected]
+    matching = [pair for pair in pairs if pair[1] is None or int(pair[1]) == expected]
     if not matching:
         return None, None, [
             (

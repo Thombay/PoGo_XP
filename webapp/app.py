@@ -7933,13 +7933,14 @@ if page == "Data Input":
                 accept_multiple_files=True,
                 key=f"medal_recording_uploads_{medal_date.isoformat()}_{medal_account}",
                 help=(
-                    "Scroll this account's medal grid and pause while each medal name and its count are both visible. "
-                    "Check inputs is still required before save."
+                    "Open each medal card and pause while the medal name and its count are both visible. "
+                    "Finished medals show the count on the badge. Check inputs is still required before save."
                 ),
             )
             st.caption(
-                "A recording prefills this account only. Pause with the medal name and its count on screen together. "
-                "Medals the recording never shows stay at the last saved value. Check inputs is still required before save."
+                "A recording prefills this account only. Pause on each medal card with the name and count on screen together. "
+                "Finished medals are read from the badge count. Medals the recording never shows stay at the last saved value. "
+                "Check inputs is still required before save."
             )
             medal_report_key = f"{medal_date.isoformat()}|{medal_account}"
             if st.button("Fill medals from recording", key=f"medal_fill_from_recording_{medal_report_key}"):

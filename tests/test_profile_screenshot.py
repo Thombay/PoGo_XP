@@ -282,6 +282,93 @@ class ParseProfileOcrTextTest(unittest.TestCase):
         self.assertEqual(parsed.xp_bar, 431_512_558)
         self.assertEqual(parsed.xp_to_next, 0)
 
+    def test_reads_glued_level_and_xp_suffix_from_current_profile(self):
+        text = """
+        13TurboDoudl12
+        &Zeraora
+        Level69
+        FRIENDSHIPLEVEL
+        00000
+        1,407,083XP
+        TRADE
+        SEND GIFT
+        BATTLE
+        TOTALACTIVITY
+        Battles Won
+        3,551
+        6,756.7
+        Distance Walked
+        Pokemon Caught
+        66,054
+        """
+        parsed = parse_profile_ocr_text(text, known_accounts=["13TurboDoudl12", "Thomzay"])
+        self.assertEqual(parsed.account, "13TurboDoudl12")
+        self.assertEqual(parsed.level, 69)
+        self.assertEqual(parsed.xp_bar, 1_407_083)
+        self.assertIsNone(parsed.xp_to_next)
+        self.assertEqual(parsed.battles_won, 3551.0)
+        self.assertEqual(parsed.distance_walked, 6756.7)
+        self.assertEqual(parsed.pokemon_caught, 66_054.0)
+
+    def test_reads_xp_when_ocr_mixes_dot_and_comma_thousands(self):
+        text = """
+        Thomzay
+        &Slowbro
+        Level65
+        FRIENDSHIPLEVEL
+        2.720,713XP
+        TOTALACTIVITY
+        BattlesWon
+        1,096
+        DistanceWalke
+        1,269.6
+        Pokemon Caught
+        36,656
+        """
+        parsed = parse_profile_ocr_text(text, known_accounts=["Thomzay"])
+        self.assertEqual(parsed.level, 65)
+        self.assertEqual(parsed.xp_bar, 2_720_713)
+        self.assertEqual(parsed.battles_won, 1096.0)
+        self.assertEqual(parsed.distance_walked, 1269.6)
+        self.assertEqual(parsed.pokemon_caught, 36_656.0)
+
+    def test_reads_xp_when_every_thousands_separator_is_a_dot(self):
+        text = """
+        LuanY3lloW
+        Level79
+        63.527.136XP
+        TOTALACTIVITY
+        Battles Won
+        7,767
+        Distance Walked
+        15,590.0
+        Pokemon Caught
+        127,690
+        """
+        parsed = parse_profile_ocr_text(text, known_accounts=["LuanY3lloW"])
+        self.assertEqual(parsed.level, 79)
+        self.assertEqual(parsed.xp_bar, 63_527_136)
+
+    def test_reads_xp_when_ocr_turns_the_last_thousands_comma_into_a_dot(self):
+        text = """
+        Trada17
+        Level75
+        134,469.729XP
+        TOTALACTIVITY
+        BattlesWon
+        3,784
+        DistanceWalke
+        3,862.8
+        Pokemon Caught
+        143,639
+        """
+        parsed = parse_profile_ocr_text(text, known_accounts=["Trada17"])
+        self.assertEqual(parsed.level, 75)
+        self.assertEqual(parsed.xp_bar, 134_469_729)
+        self.assertEqual(parsed.battles_won, 3784.0)
+        self.assertEqual(parsed.distance_walked, 3862.8)
+        self.assertEqual(parsed.pokemon_caught, 143_639.0)
+
     def test_reads_caught_when_ocr_uses_a_dot_for_thousands(self):
         text = """
         Thomzay
@@ -515,6 +602,44 @@ class ApplyXpScreenshotFillsTest(unittest.TestCase):
         self.assertEqual(session_state["xp_caught_input_2026-10-08_Gloria"], "13956")
         self.assertFalse(session_state["xp_inactive_2026-10-08_Gloria"])
         self.assertTrue(any("1,860,000" in warning and "left blank" in warning for warning in report.warnings))
+
+    def test_keeps_xp_when_profile_omits_the_denominator(self):
+        parsed = parse_profile_ocr_text(
+            """
+            Babsi5760
+            "Maus"
+            &Larvesta
+            Level66
+            FRIENDSHIPLEVEL
+            3,286,046XP
+            TOTALACTIVITY
+            1,604
+            Battles Won
+            Distance Walke
+            4,754.4
+            Pokemon Caught
+            23,792
+            """,
+            known_accounts=["Babsi", "Thomzay"],
+        )
+        self.assertEqual(parsed.account, "Babsi")
+        self.assertEqual(parsed.level, 66)
+        self.assertEqual(parsed.xp_bar, 3_286_046)
+        self.assertIsNone(parsed.xp_to_next)
+        session_state: dict[str, object] = {}
+        report = apply_xp_screenshot_fills(
+            [parsed],
+            xp_date=date(2026, 12, 17),
+            selected_accounts=["Babsi"],
+            session_state=session_state,
+            xp_to_next_by_level={66: 5_750_000},
+        )
+        self.assertEqual(session_state["xp_level_input_2026-12-17_Babsi"], 66)
+        self.assertEqual(session_state["xp_bar_input_2026-12-17_Babsi"], "3286046")
+        self.assertEqual(session_state["xp_battles_input_2026-12-17_Babsi"], "1604")
+        self.assertEqual(session_state["xp_distance_input_2026-12-17_Babsi"], "4754.4")
+        self.assertEqual(session_state["xp_caught_input_2026-12-17_Babsi"], "23792")
+        self.assertEqual(report.warnings, [])
 
     def test_keeps_xp_when_denominator_matches_level(self):
         parsed = parse_profile_ocr_text(

@@ -9,7 +9,7 @@ from webapp.profile_recording import (
     merge_profile_visits,
     select_settled_frame_indexes,
 )
-from webapp.profile_screenshot import ProfileScreenshotParse
+from webapp.profile_screenshot import ProfileScreenshotParse, parse_profile_ocr_text
 
 
 THOMZAY_OCR = """
@@ -198,6 +198,81 @@ class MergeProfileVisitsTest(unittest.TestCase):
         self.assertEqual(result.warnings, [])
         self.assertEqual(result.multi_frame, [])
 
+    def test_current_profile_layout_is_a_trainer_header(self):
+        text = """
+        13TurboDoudl12
+        &Zeraora
+        Level69
+        1,407,083XP
+        TOTALACTIVITY
+        Battles Won
+        3,551
+        Distance Walked
+        6,756.7
+        Pokemon Caught
+        66,054
+        """
+        parsed = parse_profile_ocr_text(text, known_accounts=["13TurboDoudl12"])
+        result = merge_profile_visits([parsed], xp_to_next_by_level={69: 7_250_000})
+        self.assertEqual([item.account for item in result.parses], ["13TurboDoudl12"])
+        self.assertEqual(result.parses[0].level, 69)
+        self.assertEqual(result.parses[0].xp_bar, 1_407_083)
+        self.assertEqual(result.parses[0].battles_won, 3551.0)
+        self.assertEqual(result.warnings, [])
+
+    def test_friend_postcard_does_not_overwrite_the_open_profile(self):
+        tastef = parse_profile_ocr_text(
+            """
+            Tastef
+            Level80
+            TOTALACTIVITY
+            Battles Won
+            8,682
+            DistanceWalke
+            11,987.8
+            PokemonCaught
+            248,145
+            """,
+            known_accounts=["Tastef", "Trada17"],
+        )
+        postcard = parse_profile_ocr_text(
+            """
+            Greetingsfrom
+            Wanderstartpunkt
+            Barengrabenweg
+            Lipsch,Steiermark,
+            Austria
+            Trada17
+            OPEN
+            """,
+            known_accounts=["Tastef", "Trada17"],
+        )
+        trada = parse_profile_ocr_text(
+            """
+            Trada17
+            Level75
+            134,469.729XP
+            TOTALACTIVITY
+            BattlesWon
+            3,784
+            DistanceWalke
+            3,862.8
+            Pokemon Caught
+            143,639
+            """,
+            known_accounts=["Tastef", "Trada17"],
+        )
+        result = merge_profile_visits([tastef, postcard, trada], xp_to_next_by_level={75: 12_000_000, 80: 0})
+        self.assertEqual([item.account for item in result.parses], ["Tastef", "Trada17"])
+        self.assertEqual(result.parses[0].level, 80)
+        self.assertIsNone(result.parses[0].xp_bar)
+        self.assertEqual(result.parses[0].battles_won, 8682.0)
+        self.assertEqual(result.parses[0].distance_walked, 11987.8)
+        self.assertEqual(result.parses[0].pokemon_caught, 248_145.0)
+        self.assertEqual(result.parses[1].level, 75)
+        self.assertEqual(result.parses[1].xp_bar, 134_469_729)
+        self.assertEqual(result.parses[1].battles_won, 3784.0)
+
     def test_ignores_activity_before_the_first_header(self):
         result = merge_profile_visits(
             [
@@ -281,6 +356,17 @@ class SelectSettledFrameIndexesTest(unittest.TestCase):
         black = np.zeros((2, 2), dtype=np.uint8)
         white = np.full((2, 2), 255, dtype=np.uint8)
         self.assertEqual(select_settled_frame_indexes([black, black, white, white]), [1, 3])
+
+    def test_buddy_animation_keeps_a_hold_and_a_scroll_does_not(self):
+        import numpy as np
+
+        held = np.full((10, 4, 3), 20, dtype=np.uint8)
+        animated = held.copy()
+        animated[:6] = 200
+        scrolled = held.copy()
+        scrolled[6:] = 200
+        self.assertEqual(select_settled_frame_indexes([held, animated]), [1])
+        self.assertEqual(select_settled_frame_indexes([held, scrolled]), [])
 
 
 class CombineScreenshotAndRecordingParsesTest(unittest.TestCase):

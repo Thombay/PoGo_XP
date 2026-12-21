@@ -11,6 +11,8 @@ from webapp.medal_recording import (
     fill_medal_inputs_from_recording,
     merge_medal_reads,
     parse_medal_frame_text,
+    select_medal_frames_by_titles,
+    select_medal_settled_frame_indexes,
 )
 
 
@@ -93,6 +95,59 @@ class ParseMedalFrameTextTest(unittest.TestCase):
     def test_one_number_is_not_given_to_two_medals(self):
         self.assertEqual(parse_medal_frame_text("Jogger 10 Collector", _MEDALS), {"jogger": 10.0})
 
+    def test_finished_medal_card_reads_the_badge_count(self):
+        parsed = parse_medal_frame_text("Collector\nCatch 50,000 Pokemon.\n107,672", _MEDALS)
+        self.assertEqual(parsed, {"collector": 107672.0})
+
+    def test_unfinished_medal_card_reads_the_count_before_the_goal(self):
+        parsed = parse_medal_frame_text("Jogger\nExplore 10,000 km.\n9,685.3\n/10,000", _MEDALS)
+        self.assertEqual(parsed, {"jogger": 9685.3})
+
+    def test_period_thousands_on_a_finished_card_are_not_decimals(self):
+        medals = _MEDALS + [("scientist", "Scientist")]
+        parsed = parse_medal_frame_text("Scientist\nEvolve 2.000 Pokemon.\n2.360", medals)
+        self.assertEqual(parsed, {"scientist": 2360.0})
+
+    def test_ocr_can_drop_spaces_in_medal_names(self):
+        medals = _MEDALS + [("berry_master", "Berry Master")]
+        parsed = parse_medal_frame_text("BerryMaster\nFeed Pokemon 15,000 Berries at Gyms.\n15,281", medals)
+        self.assertEqual(parsed, {"berry_master": 15281.0})
+
+    def test_life_of_the_party_matches_the_form_name(self):
+        medals = _MEDALS + [("life_of_a_party", "Life of a Party")]
+        parsed = parse_medal_frame_text("Life of the Party\nComplete 200 Party Challenges\n630", medals)
+        self.assertEqual(parsed, {"life_of_a_party": 630.0})
+
+    def test_type_medal_card_uses_the_trainer_class_title(self):
+        medals = _MEDALS + [("normal", "Normal"), ("fighting", "Fighting")]
+        parsed = parse_medal_frame_text(
+            "Schoolkid\nCatch 2,500 Normal-type Pokemon.\n25,033\nREWARDS\n+4 Normal-type catch bonus",
+            medals,
+        )
+        self.assertEqual(parsed, {"normal": 25033.0})
+        fighting = parse_medal_frame_text(
+            "Black Belt\nCatch 2,500 Fighting-type Pokemon.\n5,313\nREWARDS\n+4 Fighting-type catch bonus",
+            medals,
+        )
+        self.assertEqual(fighting, {"fighting": 5313.0})
+
+    def test_showcase_dates_and_reward_labels_are_not_counts(self):
+        medals = _MEDALS + [("showcase_star", "Showcase Star")]
+        parsed = parse_medal_frame_text(
+            "Showcase Star\nWin 50 PokeStop Showcases.\n18\n/50\nREWARDS\nPikachu, Ph.D\nPose\n"
+            "COMPLETED CHALLENGES\n11/03/2026\n10/13/2026\n9/21/2026",
+            medals,
+        )
+        self.assertEqual(parsed, {"showcase_star": 18.0})
+
+    def test_finished_card_ignores_a_leading_junk_digit(self):
+        medals = _MEDALS + [("kanto", "Kanto")]
+        parsed = parse_medal_frame_text(
+            "Kanto\nRegister 151 Pokemon first discovered in the Kanto region.\n1\n151",
+            medals,
+        )
+        self.assertEqual(parsed, {"kanto": 151.0})
+
 
 class MergeMedalReadsTest(unittest.TestCase):
     def test_last_successful_subset_wins(self):
@@ -112,6 +167,16 @@ class MergeMedalReadsTest(unittest.TestCase):
             ]
         )
         self.assertEqual(merged, {"jogger": 10.0, "collector": 20.0})
+
+    def test_repeated_count_beats_a_later_misread(self):
+        merged = merge_medal_reads(
+            [
+                {"kalos": 72},
+                {"kalos": 72},
+                {"kalos": 2},
+            ]
+        )
+        self.assertEqual(merged, {"kalos": 72.0})
 
     def test_empty_reads_stay_empty(self):
         self.assertEqual(merge_medal_reads([]), {})
@@ -276,6 +341,36 @@ class FillMedalInputsFromRecordingTest(unittest.TestCase):
         )
         self.assertEqual(report.filled, [])
         self.assertEqual(report.warnings, ["bad.mp4: ffmpeg failed"])
+
+    def test_similar_medal_card_bottoms_still_keep_each_title(self):
+        import numpy as np
+
+        first = np.zeros((10, 4, 3), dtype=np.uint8)
+        first[:3] = 40
+        first[6:] = 200
+        second = first.copy()
+        second[:3] = 180
+        kept = select_medal_settled_frame_indexes([first, first, second, second])
+        self.assertEqual(len(kept), 2)
+        self.assertNotEqual(kept[0], kept[1])
+
+    def test_title_change_keeps_the_later_frame_of_each_medal(self):
+        kept = select_medal_frames_by_titles(
+            ["Kanto", "Kanto", "Collector", "Collector", "Scientist"]
+        )
+        self.assertEqual(kept, [1, 3, 4])
+
+    def test_split_bug_catcher_title_is_kept(self):
+        kept = select_medal_frames_by_titles(
+            ["Bug\nCatcher", "Bug\nCatcher", "Hex Maniac"]
+        )
+        self.assertEqual(kept, [1, 2])
+        medals = _MEDALS + [("bug", "Bug")]
+        parsed = parse_medal_frame_text(
+            "Bug\nCatcher\nCatch 2,500 Bug-type Pokemon.\n10,204\nREWARDS\n+4 Bug-type catch bonus",
+            medals,
+        )
+        self.assertEqual(parsed, {"bug": 10204.0})
 
     def test_recording_with_no_settled_frames_warns(self):
         def frame_extractor(_video_bytes: bytes) -> tuple[list[bytes], list[str]]:
